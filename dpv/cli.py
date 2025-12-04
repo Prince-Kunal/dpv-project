@@ -1,171 +1,98 @@
-"""Command-line interface for dependency analysis."""
+"""
+Command Line Interface for the DPV (Dependency Project Visualizer)
+"""
 
 import argparse
-import sys
 from pathlib import Path
+from typing import Optional
 
-from dpv.analyzer import find_cycles, find_dead_modules
-from dpv.graph import build_graph
-from dpv.output import export_dot, print_ascii_tree, write_json_report
-from dpv.parser import extract_imports
 from dpv.scanner import iter_py_files
+from dpv.parser import parse_imports
+from dpv.resolver import build_module_map
+from dpv.graph import build_graph
+from dpv.analyzer import find_cycles, find_dead_modules, compute_module_metrics
+from dpv.output import write_json
 
 
-def cmd_scan(args):
-    """Scan Python files and extract imports."""
-    root = Path(args.root)
-    if not root.exists():
-        print(f"Error: {root} does not exist", file=sys.stderr)
-        sys.exit(1)
-    
-    file_count = 0
-    import_count = 0
-    
-    try:
-        for py_file in iter_py_files(root):
-            file_count += 1
-            imports = extract_imports(py_file)
-            import_count += len(imports)
-    except Exception as e:
-        print(f"Error during scan: {e}", file=sys.stderr)
-        sys.exit(1)
-    
-    print(f"Scanned {file_count} files, found {import_count} imports.")
+def run_scan(folder: str, json_path: Optional[str]):
+    """
+    Scan a folder for python files, build dependency graph,
+    analyze cycles + dead modules, and optionally output JSON.
+    """
 
+    root = Path(folder).resolve()
+    print(f"📂 Scanning: {root}")
 
-def cmd_graph(args):
-    """Build and visualize dependency graph."""
-    root = Path(args.root)
-    if not root.exists():
-        print(f"Error: {root} does not exist", file=sys.stderr)
-        sys.exit(1)
-    
-    # Collect import records
+    # 1) collect python files
+    py_files = list(iter_py_files(root))
+    print(f"📄 Python files found: {len(py_files)}")
+
+    # 2) build module path map
+    module_map = build_module_map(root)
+
+    # 3) parse all imports
     import_records_by_file = {}
-    try:
-        for py_file in iter_py_files(root):
-            imports = extract_imports(py_file)
-            if imports:
-                import_records_by_file[str(py_file)] = imports
-    except Exception as e:
-        print(f"Error during parsing: {e}", file=sys.stderr)
-        sys.exit(1)
-    
-    # Build graph
-    try:
-        graph = build_graph(import_records_by_file)
-    except Exception as e:
-        print(f"Error building graph: {e}", file=sys.stderr)
-        sys.exit(1)
-    
-    # Output based on flags
-    if args.ascii:
-        try:
-            print_ascii_tree(graph)
-        except Exception as e:
-            print(f"Error printing tree: {e}", file=sys.stderr)
-            sys.exit(1)
-    
-    if args.dot:
-        try:
-            export_dot(graph, args.dot)
-            print(f"DOT file written to {args.dot}")
-        except Exception as e:
-            print(f"Error writing DOT file: {e}", file=sys.stderr)
-            sys.exit(1)
-    
-    if not args.ascii and not args.dot:
-        # Default: print ASCII tree if no output specified
-        print_ascii_tree(graph)
+    for f in py_files:
+        import_records_by_file[str(f)] = parse_imports(f, root)
+
+    # 4) build dependency graph
+    graph = build_graph(import_records_by_file, module_map)
+
+    # 5) analysis
+    cycles = find_cycles(graph)
+    dead_modules = find_dead_modules(graph)
+    metrics = compute_module_metrics(graph, module_map)
+
+    # 6) summary printing
+    print(f"📦 Modules: {len(graph.nodes())}")
+    print(f"🔗 Edges: {sum(len(graph.neighbors(n)) for n in graph.nodes())}")
+    print(f"🔁 Cycles found: {len(cycles)}")
+    print(f"🪦 Dead modules: {len(dead_modules)}")
+
+    # 7) write JSON if requested
+    if json_path:
+        output_data = {
+            "graph": graph.to_adjacency_dict(),
+            "cycles": cycles,
+            "dead_modules": dead_modules,
+            "metrics": metrics,
+            "files_scanned": len(py_files),
+            "imports_found": sum(len(v) for v in import_records_by_file.values())
+        }
+
+        write_json(json_path, output_data)
+        print(f"💾 Report saved → {json_path}")
 
 
-def cmd_report(args):
-    """Generate dependency analysis report."""
-    root = Path(args.root)
-    if not root.exists():
-        print(f"Error: {root} does not exist", file=sys.stderr)
-        sys.exit(1)
-    
-    # Collect import records
-    import_records_by_file = {}
-    try:
-        for py_file in iter_py_files(root):
-            imports = extract_imports(py_file)
-            if imports:
-                import_records_by_file[str(py_file)] = imports
-    except Exception as e:
-        print(f"Error during parsing: {e}", file=sys.stderr)
-        sys.exit(1)
-    
-    # Build graph
-    try:
-        graph = build_graph(import_records_by_file)
-    except Exception as e:
-        print(f"Error building graph: {e}", file=sys.stderr)
-        sys.exit(1)
-    
-    # Find cycles and dead modules
-    try:
-        cycles = find_cycles(graph)
-        dead = find_dead_modules(graph)
-    except Exception as e:
-        print(f"Error analyzing graph: {e}", file=sys.stderr)
-        sys.exit(1)
-    
-    # Write JSON report if requested
-    if args.json:
-        try:
-            write_json_report(graph, cycles, dead, args.json)
-            print(f"Report written to {args.json}")
-        except Exception as e:
-            print(f"Error writing report: {e}", file=sys.stderr)
-            sys.exit(1)
-    else:
-        # Print summary if no JSON output
-        print(f"Cycles found: {len(cycles)}")
-        print(f"Dead modules: {len(dead)}")
-        if cycles:
-            print("\nCycles:")
-            for cycle in cycles:
-                print(f"  {' -> '.join(cycle)}")
-        if dead:
-            print(f"\nDead modules: {', '.join(dead)}")
+def run_report(json_path: str):
+    """Load and pretty-print a report.json."""
+    from dpv.output import read_json
+
+    obj = read_json(json_path)
+    print(obj)
 
 
 def main():
-    """Main CLI entry point."""
-    parser = argparse.ArgumentParser(description="Python dependency analyzer")
-    subparsers = parser.add_subparsers(dest='command', help='Available commands')
-    
+    parser = argparse.ArgumentParser(description="DPV - Dependency Project Visualizer")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
     # scan command
-    scan_parser = subparsers.add_parser('scan', help='Scan Python files for imports')
-    scan_parser.add_argument('root', type=str, help='Root directory to scan')
-    
-    # graph command
-    graph_parser = subparsers.add_parser('graph', help='Build and visualize dependency graph')
-    graph_parser.add_argument('root', type=str, help='Root directory to analyze')
-    graph_parser.add_argument('--ascii', action='store_true', help='Print ASCII tree')
-    graph_parser.add_argument('--dot', type=str, metavar='PATH', help='Write DOT file')
-    
+    scan = sub.add_parser("scan", help="Scan a folder and generate dependency report")
+    scan.add_argument("folder", help="Folder to scan")
+    scan.add_argument("--json", help="Output JSON file")
+
     # report command
-    report_parser = subparsers.add_parser('report', help='Generate dependency analysis report')
-    report_parser.add_argument('root', type=str, help='Root directory to analyze')
-    report_parser.add_argument('--json', type=str, metavar='PATH', help='Write JSON report')
-    
+    rep = sub.add_parser("report", help="Pretty print a JSON report")
+    rep.add_argument("json_path", help="Path to report.json")
+
     args = parser.parse_args()
-    
-    if not args.command:
-        parser.print_help()
-        sys.exit(1)
-    
-    if args.command == 'scan':
-        cmd_scan(args)
-    elif args.command == 'graph':
-        cmd_graph(args)
-    elif args.command == 'report':
-        cmd_report(args)
+
+    if args.cmd == "scan":
+        run_scan(args.folder, args.json)
+
+    elif args.cmd == "report":
+        run_report(args.json_path)
 
 
 if __name__ == "__main__":
     main()
-
